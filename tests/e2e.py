@@ -260,17 +260,33 @@ def main():
             token_a = cfg_a["token"]
             close_modal(page_a)
 
-            # PDF 담기
+            # PDF 담기 (업로드 진행률을 눈으로 보기 위해 CDP로 업로드 속도를 140KB/s로 제한)
+            cdp_a = ctx_a.new_cdp_session(page_a)
+            cdp_a.send("Network.enable")
+            cdp_a.send("Network.emulateNetworkConditions", {"offline": False, "latency": 10, "downloadThroughput": -1, "uploadThroughput": 140 * 1024})
             page_a.set_input_files("#fileInput", pdf)
             page_a.wait_for_selector(".book-card", timeout=60000)
             title_a = page_a.text_content(".book-card .book-title")
             check("A: 책 제목", "스피노자" in (title_a or ""), title_a)
 
-            # 로그인 상태이므로 백그라운드 R2 업로드 → '☁ R2 백업' 배지
+            # 로그인 상태이므로 백그라운드 R2 업로드: 카드 배지와 모달 진행률이 같이 오른다
+            page_a.wait_for_function(
+                "() => { const b = document.querySelector('.book-card .cover-badge'); return b && b.textContent.includes('올리는 중'); }",
+                timeout=30000,
+            )
+            open_modal(page_a)
+            page_a.wait_for_selector("#syncProgress", state="visible", timeout=15000)
+            page_a.wait_for_function("() => { const p = document.getElementById('syncProgressPct'); return p && /[1-9][0-9]?%/.test(p.textContent); }", timeout=20000)
+            label = page_a.text_content("#syncProgressLabel")
+            pct = page_a.text_content("#syncProgressPct")
+            check("A: 모달에 R2 업로드 진행률(%) 표시", "올리는 중" in label and "%" in pct, f"{label} / {pct}")
+            page_a.screenshot(path=str(shots / "03a_deviceA_r2_upload_progress_desktop.png"))
+            close_modal(page_a)
             page_a.wait_for_function(
                 "() => { const b = document.querySelector('.book-card .cover-badge'); return b && b.textContent.includes('R2 백업'); }",
-                timeout=60000,
+                timeout=90000,
             )
+            cdp_a.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1})
             badge = page_a.text_content(".book-card .cover-badge")
             check("A: R2 업로드 완료 배지", "R2 백업" in badge, badge)
             page_a.screenshot(path=str(shots / "03_deviceA_library_r2_backup_desktop.png"))
@@ -376,10 +392,21 @@ def main():
             check("B: 열기 전에는 PDF 파일 없음(클라우드 전용)", len(files_b) == 0)
             page_b.screenshot(path=str(shots / "07_deviceB_library_cloud_badge_desktop.png"))
 
-            # 책 열기 → R2 자동 다운로드 → 2쪽·하이라이트·메모 복원
+            # 책 열기 → R2 자동 다운로드 → 2쪽·하이라이트·메모 복원 (다운로드 진행 배지를 보려고 160KB/s로 제한)
+            cdp_b = ctx_b.new_cdp_session(page_b)
+            cdp_b.send("Network.enable")
+            cdp_b.send("Network.emulateNetworkConditions", {"offline": False, "latency": 10, "downloadThroughput": 160 * 1024, "uploadThroughput": -1})
             t0 = time.time()
             page_b.click(".book-card")
+            page_b.wait_for_function(
+                "() => { const b = document.querySelector('.book-card .cover-badge'); return b && b.textContent.includes('내려받는 중'); }",
+                timeout=15000,
+            )
+            badge_dl = page_b.text_content(".book-card .cover-badge")
+            check("B: R2 다운로드 진행 배지", "내려받는 중" in badge_dl, badge_dl)
+            page_b.screenshot(path=str(shots / "07b_deviceB_downloading_desktop.png"))
             wait_reader_page(page_b, 2, timeout=60000, need_text=True)
+            cdp_b.send("Network.emulateNetworkConditions", {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1})
             dl_secs = time.time() - t0
             check("B: 책을 누르면 R2에서 받아 2쪽으로 바로 열림", page_b.input_value("#pageInput") == "2", f"{dl_secs:.1f}s")
             check("B: 쪽수 159", page_b.text_content("#pageTotal") == "159")

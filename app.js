@@ -198,9 +198,10 @@ function renderLibrary() {
     }
 
     let meta;
+    const uploadingNow = !!(transfer && transfer.kind === 'upload');
     if (!hasLocal && inCloud) meta = total ? `${page} / ${total}쪽 (${pct}%)` : 'PDF 원본이 클라우드에 있어요';
     else if (!hasLocal) meta = 'PDF 파일 없음, 눌러서 다시 담기';
-    else if (loggedIn && !inCloud) meta = total ? `${page} / ${total}쪽 (${pct}%) · R2 올리기 전` : 'R2 올리기 전';
+    else if (loggedIn && !inCloud && !uploadingNow) meta = total ? `${page} / ${total}쪽 (${pct}%) · R2 올리기 전` : 'R2 올리기 전';
     else meta = total ? `${page} / ${total}쪽 (${pct}%)` : '쪽수 정보 없음';
 
     const action = hasLocal ? '열기' : (inCloud ? '클라우드에서 내려받아 열기' : 'PDF 다시 담기');
@@ -1293,10 +1294,11 @@ function readCloudUrl() {
 }
 
 function setSyncButtonsBusy(busy) {
-  for (const b of [els.btnSyncNow, els.btnCloudAuthSubmit, els.btnCloudTest, els.btnCloudUrlSave, els.btnCloudLogout]) {
-    if (b) b.disabled = !!busy;
+  // 동기화 중에는 '지금 동기화'만 잠그고, 주소 저장·연결 확인·로그아웃은 그대로 쓸 수 있게 둔다
+  if (els.btnSyncNow) {
+    els.btnSyncNow.disabled = !!busy;
+    els.btnSyncNow.textContent = busy ? '동기화 중…' : '지금 동기화';
   }
-  if (els.btnSyncNow) els.btnSyncNow.textContent = busy ? '동기화 중…' : '지금 동기화';
 }
 
 async function withCloudBusy(btn, fn) {
@@ -1475,6 +1477,8 @@ async function uploadBookPdf(book) {
   try {
     const res = await uploadPdf(state.cloud, book.id, new Blob([buf], { type: 'application/pdf' }), (ratio) => {
       setTransfer(book.id, { kind: 'upload', ratio });
+      // 동기화 전체 진행 중(cloudBusy)에는 renderTransferBar 가 쉬므로 모달 진행률을 직접 갱신한다
+      setCloudProgress(`PDF를 R2에 올리는 중 · ${book.title}`, ratio);
     });
     const fresh = await db.getBook(book.id);
     if (fresh) {
