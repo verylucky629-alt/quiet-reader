@@ -4,8 +4,8 @@
 import * as pdfjsLib from './vendor/pdfjs/pdf.min.mjs';
 import * as db from './db.js';
 import {
-  loadSyncConfig, saveSyncConfig, isConfigured,
-  testConnection, runSync, getLastSync, normalizeBase,
+  loadCloudConfig, saveCloudConfig, isLoggedIn, normalizeBase, getLastSync,
+  testConnection, signup, login, logout, fetchMe, runSync, uploadPdf, downloadPdf, deletePdf,
 } from './sync.js';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = './vendor/pdfjs/pdf.worker.min.mjs';
@@ -41,7 +41,11 @@ const state = {
   popShade: 'grey1',
   editingNoteId: null,
   prefs: { font: 'gaegu', theme: 'auto' },
-  syncCfg: { apiUrl: '', token: '' },
+  cloud: { apiUrl: '', token: '', user: null },
+  authTab: 'login',
+  cloudBusy: false,
+  transfers: new Map(),
+  uploadErrors: new Map(),
   attachToBook: null,
   drawerOpen: false,
   toolbarTouching: false,
@@ -55,6 +59,8 @@ let toastTimer = null;
 let selTimer = null;
 let hintTimer = null;
 let resizeTimer = null;
+let cloudPushTimer = null;
+let toastThrottleAt = 0;
 
 const els = {};
 
@@ -139,9 +145,9 @@ function openModal(which) {
   els.modalBackdrop.hidden = false;
   els[which].hidden = false;
   if (which === 'syncModal') {
-    els.syncUrl.value = state.syncCfg.apiUrl || '';
-    els.syncToken.value = state.syncCfg.token || '';
-    updateSyncStatusLine();
+    els.cloudUrl.value = state.cloud.apiUrl || '';
+    updateCloudUI();
+    verifyCloudSession();
   }
   if (which === 'fontModal') syncPrefsUI();
 }
@@ -166,22 +172,44 @@ function renderLibrary() {
   els.emptyState.hidden = books.length > 0;
   els.bookGrid.hidden = books.length === 0;
   if (!books.length) { els.bookGrid.replaceChildren(); return; }
+  const loggedIn = isLoggedIn(state.cloud);
 
   els.bookGrid.innerHTML = books.map((b) => {
     const total = b.pageCount || 0;
     const page = clamp(b.lastPage || 1, 1, Math.max(1, total));
     const pct = total ? Math.round((page / total) * 100) : 0;
-    const ghost = b.hasFile === false;
+    const hasLocal = b.hasFile !== false;
+    const inCloud = loggedIn && !!b.r2Key;
+    const transfer = state.transfers.get(b.id);
+    const uploadFailed = loggedIn && hasLocal && !inCloud && state.uploadErrors.has(b.id);
     const cover = b.cover ? `<img src="${b.cover}" alt="" draggable="false" />` : `<span class="cover-placeholder">${esc(b.title)}</span>`;
-    const meta = ghost
-      ? 'PDF 파일 없음, 눌러서 다시 담기'
-      : total ? `${page} / ${total}쪽 (${pct}%)` : '쪽수 정보 없음';
+
+    let badge = '';
+    if (transfer && transfer.kind === 'download') {
+      badge = `<span class="cover-badge busy">☁ 내려받는 중 ${Math.round((transfer.ratio || 0) * 100)}%</span>`;
+    } else if (transfer && transfer.kind === 'upload') {
+      badge = `<span class="cover-badge busy">☁ 올리는 중 ${Math.round((transfer.ratio || 0) * 100)}%</span>`;
+    } else if (inCloud && !hasLocal) {
+      badge = `<span class="cover-badge cloud">☁ 클라우드</span>`;
+    } else if (inCloud && hasLocal) {
+      badge = `<span class="cover-badge cloud" title="PDF 원본이 R2에 올라가 있어요">☁ R2 백업</span>`;
+    } else if (uploadFailed) {
+      badge = `<span class="cover-badge pending" title="R2에 아직 올라가지 않았어요. 지금 동기화로 다시 시도해요">☁ 대기</span>`;
+    }
+
+    let meta;
+    if (!hasLocal && inCloud) meta = total ? `${page} / ${total}쪽 (${pct}%)` : 'PDF 원본이 클라우드에 있어요';
+    else if (!hasLocal) meta = 'PDF 파일 없음, 눌러서 다시 담기';
+    else if (loggedIn && !inCloud) meta = total ? `${page} / ${total}쪽 (${pct}%) · R2 올리기 전` : 'R2 올리기 전';
+    else meta = total ? `${page} / ${total}쪽 (${pct}%)` : '쪽수 정보 없음';
+
+    const action = hasLocal ? '열기' : (inCloud ? '클라우드에서 내려받아 열기' : 'PDF 다시 담기');
     return `
-      <article class="book-card" data-id="${esc(b.id)}" tabindex="0" role="button" aria-label="${esc(b.title)} ${ghost ? 'PDF 다시 담기' : '열기'}">
-        <div class="cover">${cover}</div>
+      <article class="book-card" data-id="${esc(b.id)}" tabindex="0" role="button" aria-label="${esc(b.title)} ${action}">
+        <div class="cover">${cover}${badge}</div>
         <button class="card-menu-btn" type="button" data-menu="${esc(b.id)}" aria-label="책 메뉴">⋯</button>
         <div class="book-title">${esc(b.title)}</div>
-        <div class="book-meta">${meta}</div>
+        <div class="book-meta">${esc(meta)}</div>
         <div class="progress" aria-hidden="true"><i style="width:${pct}%"></i></div>
       </article>`;
   }).join('');
@@ -254,6 +282,7 @@ async function renameBook(bookId, newTitle) {
   }
   await refreshLibrary();
   toast('제목을 바꿨어요');
+  scheduleCloudPush();
 }
 
 function confirmDeleteBook(bookId) {
@@ -272,8 +301,21 @@ async function deleteBook(bookId) {
   for (const h of hs) await db.putHighlight({ ...h, deleted: 1, updatedAt: now });
   await db.putBook({ ...book, deleted: 1, hasFile: false, cover: null, updatedAt: now });
   await db.deleteFile(bookId).catch(() => {});
+  // 로그인 상태라면 R2에 올라가 있는 PDF 원본도 함께 정리한다
+  if (isLoggedIn(state.cloud) && book.r2Key) {
+    try {
+      await deletePdf(state.cloud, bookId);
+      const fresh = await db.getBook(bookId);
+      if (fresh) await db.putBook({ ...fresh, r2Key: '', fileSize: 0 });
+    } catch (err) {
+      console.warn('r2 delete failed', err);
+    }
+  }
+  state.uploadErrors.delete(bookId);
+  state.transfers.delete(bookId);
   await refreshLibrary();
   toast('서재에서 지웠어요');
+  scheduleCloudPush();
 }
 
 // ── 책 담기 ───────────────────────────────
@@ -297,6 +339,7 @@ async function handleFiles(fileList, attachTo = null) {
     }
   }
   await refreshLibrary();
+  if (isLoggedIn(state.cloud)) backgroundPushAndUpload();
 }
 
 async function renderCover(doc) {
@@ -456,19 +499,33 @@ async function closeReader() {
 }
 
 async function openBook(bookId, pageOpt = null) {
-  const book = await db.getBook(bookId);
+  let book = await db.getBook(bookId);
   if (!book || book.deleted) {
     history.replaceState(null, '', location.pathname + location.search);
     await showLibrary();
     return;
   }
-  if (book.hasFile === false) {
+  let data = null;
+  try { data = await db.getFile(book.id); } catch (_) { data = null; }
+  if (!data && book.r2Key && isLoggedIn(state.cloud)) {
+    // 다른 기기에서 올라간 책: R2에서 PDF 원본을 내려받아 IndexedDB에 캐시한 뒤 연다
+    try {
+      data = await downloadBookPdf(book);
+      const fresh = await db.getBook(bookId);
+      if (fresh) book = fresh;
+    } catch (err) {
+      console.warn('download failed', err);
+      if (err && err.code === 'unauthorized') handleUnauthorized();
+      toast('클라우드에서 PDF를 내려받지 못했어요: ' + (err && err.message ? err.message : '나중에 다시 시도해 주세요'), 3200);
+      await showLibrary();
+      return;
+    }
+  }
+  if (!data && book.hasFile === false) {
     await showLibrary();
     pickFileForBook(book.id);
     return;
   }
-  let data = null;
-  try { data = await db.getFile(book.id); } catch (_) { data = null; }
   if (!data) {
     toast('이 책의 PDF 파일이 기기에 없어요. 다시 담아 주세요.');
     await showLibrary();
@@ -543,6 +600,7 @@ async function saveProgressNow() {
   if (prev.lastPage === next.lastPage && prev.zoom === next.zoom && prev.lastOpenedAt && Date.now() - prev.lastOpenedAt < 1500) return;
   state.book = next;
   try { await db.putBook(next); } catch (err) { console.warn('save progress', err); }
+  scheduleCloudPush();
 }
 
 // ── 렌더링 ────────────────────────────────
@@ -870,6 +928,7 @@ async function addHighlight({ note = '' } = {}) {
   renderDrawerList();
   hideHint();
   toast(h.note ? '메모와 함께 하이라이트를 칠했어요' : '회색 하이라이트를 칠했어요');
+  scheduleCloudPush();
   return h;
 }
 
@@ -938,6 +997,7 @@ async function saveHlPopover() {
   renderDrawerList();
   closeHlPopover();
   toast('하이라이트를 고쳤어요');
+  scheduleCloudPush();
 }
 
 async function deleteHighlight(id) {
@@ -951,6 +1011,7 @@ async function deleteHighlight(id) {
   updateHighlightCount();
   renderDrawerList();
   toast('하이라이트를 지웠어요');
+  scheduleCloudPush();
 }
 
 // ── 드로어 ────────────────────────────────
@@ -1184,81 +1245,393 @@ async function importJsonFile(file) {
   toast(`가져왔어요: ${parts.join(', ')}`);
 }
 
-// ── 동기화 ────────────────────────────────
-function updateSyncStatusLine(extra = null, kind = '') {
+// ── 클라우드 로그인 / 동기화 ───────────────
+function updateCloudStatusLine(extra = null, kind = '') {
   const el = els.syncStatus;
+  if (!el) return;
   el.classList.remove('ok', 'err');
   if (kind) el.classList.add(kind);
   if (extra) { el.textContent = extra; return; }
-  const last = getLastSync();
-  if (!isConfigured(state.syncCfg)) {
-    el.textContent = '연결 안 됨, 이 기기에만 저장 중';
+  if (!isLoggedIn(state.cloud)) {
+    el.textContent = state.cloud.apiUrl
+      ? '로그인 전, 이 기기에만 저장 중'
+      : '서버 주소를 넣고 로그인하면 기기끼리 이어져요. 지금은 이 기기에만 저장 중';
     return;
   }
+  const last = getLastSync();
+  const cloudCount = (state.books || []).filter((b) => !b.deleted && b.r2Key).length;
+  const r2part = cloudCount ? ` · R2 PDF ${cloudCount}개` : '';
   if (last && last.at) {
-    el.textContent = `연결됨, 마지막 동기화 ${fmtDateTime(last.at)} (하이라이트 ${last.highlights}개, 책 ${last.books}권)`;
+    el.textContent = `동기화됨 · 마지막 ${fmtDateTime(last.at)} · 책 ${last.books}권 · 하이라이트 ${last.highlights}개${r2part}`;
   } else {
-    el.textContent = '설정됨, 아직 동기화 전이에요';
+    el.textContent = '로그인됨, 아직 동기화 전이에요. 지금 동기화를 눌러 주세요.';
   }
 }
 
-function readSyncInputs() {
-  return {
-    apiUrl: normalizeBase(els.syncUrl.value),
-    token: els.syncToken.value.trim(),
-  };
+function updateCloudUI() {
+  const logged = isLoggedIn(state.cloud);
+  if (els.cloudAuth) els.cloudAuth.hidden = logged;
+  if (els.cloudAccount) els.cloudAccount.hidden = !logged;
+  if (els.cloudAccountEmail) els.cloudAccountEmail.textContent = logged ? state.cloud.user.email : '';
+  if (els.cloudDot) els.cloudDot.hidden = !logged;
+  if (els.cloudUrl && document.activeElement !== els.cloudUrl) els.cloudUrl.value = state.cloud.apiUrl || '';
+  if (els.cloudAuthTabs) {
+    for (const b of els.cloudAuthTabs.querySelectorAll('[data-authtab]')) {
+      const active = b.dataset.authtab === state.authTab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+    }
+  }
+  if (els.btnCloudAuthSubmit) els.btnCloudAuthSubmit.textContent = state.authTab === 'signup' ? '회원가입' : '로그인';
+  if (els.cloudPwHint) els.cloudPwHint.textContent = state.authTab === 'signup' ? '8자 이상' : '가입한 비밀번호';
+  if (els.cloudPassword) els.cloudPassword.setAttribute('autocomplete', state.authTab === 'signup' ? 'new-password' : 'current-password');
+  updateCloudStatusLine();
 }
 
-async function onSyncSave() {
-  const cfg = readSyncInputs();
-  state.syncCfg = saveSyncConfig(cfg);
-  els.syncUrl.value = state.syncCfg.apiUrl;
-  updateSyncStatusLine();
-  toast(state.syncCfg.apiUrl ? '동기화 설정을 저장했어요' : '동기화 설정을 비웠어요. 이 기기에만 저장해요');
+function readCloudUrl() {
+  return normalizeBase(els.cloudUrl ? els.cloudUrl.value : '');
 }
 
-async function withSyncBusy(btn, fn) {
-  const buttons = [els.btnSyncSave, els.btnSyncTest, els.btnSyncNow];
+function setSyncButtonsBusy(busy) {
+  for (const b of [els.btnSyncNow, els.btnCloudAuthSubmit, els.btnCloudTest, els.btnCloudUrlSave, els.btnCloudLogout]) {
+    if (b) b.disabled = !!busy;
+  }
+  if (els.btnSyncNow) els.btnSyncNow.textContent = busy ? '동기화 중…' : '지금 동기화';
+}
+
+async function withCloudBusy(btn, fn) {
+  const buttons = [els.btnCloudUrlSave, els.btnCloudTest, els.btnCloudAuthSubmit, els.btnSyncNow, els.btnCloudLogout].filter(Boolean);
   buttons.forEach((b) => { b.disabled = true; });
-  const old = btn.textContent;
-  btn.textContent = '처리 중…';
+  const old = btn ? btn.textContent : '';
+  if (btn) btn.textContent = '처리 중…';
   try { await fn(); } finally {
     buttons.forEach((b) => { b.disabled = false; });
-    btn.textContent = old;
+    // 상태 문구는 호출한 쪽이 직접 정한다 (성공/실패 메시지를 before 에서 덮지 않게)
+    if (btn && btn !== els.btnCloudAuthSubmit) btn.textContent = old;
+    if (els.btnCloudAuthSubmit) els.btnCloudAuthSubmit.textContent = state.authTab === 'signup' ? '회원가입' : '로그인';
   }
 }
 
-async function onSyncTest() {
-  await withSyncBusy(els.btnSyncTest, async () => {
+function setCloudProgress(label, ratio) {
+  if (!els.syncProgress) return;
+  if (!label) {
+    els.syncProgress.hidden = true;
+    els.syncProgressPct.textContent = '';
+    els.syncProgressBar.classList.remove('indeterminate');
+    els.syncProgressBar.style.width = '0%';
+    return;
+  }
+  els.syncProgress.hidden = false;
+  els.syncProgressLabel.textContent = label;
+  if (ratio === null || ratio === undefined) {
+    els.syncProgressPct.textContent = '';
+    els.syncProgressBar.classList.add('indeterminate');
+  } else {
+    els.syncProgressBar.classList.remove('indeterminate');
+    const pct = Math.round(clamp(ratio, 0, 1) * 100);
+    els.syncProgressPct.textContent = pct + '%';
+    els.syncProgressBar.style.width = pct + '%';
+  }
+}
+
+// 책 카드의 진행 배지(올리는 중/내려받는 중 %)를 갱신한다
+function setTransfer(bookId, info) {
+  const prev = state.transfers.get(bookId);
+  const ratio = typeof info.ratio === 'number' ? clamp(info.ratio, 0, 1) : 0;
+  const next = { ...info, ratio };
+  state.transfers.set(bookId, next);
+  const prevPct = prev && prev.kind === next.kind ? Math.round((prev.ratio || 0) * 100) : -1;
+  const nextPct = Math.round(ratio * 100);
+  if (prevPct !== nextPct) renderLibrary();
+  renderTransferBar();
+  if (next.kind === 'download' && prevPct !== nextPct) {
+    const now = Date.now();
+    if (now - toastThrottleAt > 450 || nextPct >= 100) {
+      toastThrottleAt = now;
+      toast(`☁ PDF 내려받는 중 ${nextPct}%`, 1500);
+    }
+  }
+}
+
+function clearTransfer(bookId) {
+  state.transfers.delete(bookId);
+  renderLibrary();
+  renderTransferBar();
+}
+
+function renderTransferBar() {
+  if (!els.syncProgress || state.cloudBusy) return;
+  const active = [...state.transfers.entries()][0];
+  if (!active) { setCloudProgress(null); return; }
+  const [id, t] = active;
+  const book = state.books.find((b) => b.id === id);
+  const name = book ? book.title : '';
+  const what = t.kind === 'upload' ? 'PDF를 R2에 올리는 중' : 'R2에서 PDF를 내려받는 중';
+  setCloudProgress(`${what}${name ? ' · ' + name : ''}`, t.ratio || 0);
+}
+
+// ── 계정 ─────────────────────────────────
+async function onCloudUrlSave() {
+  const url = readCloudUrl();
+  state.cloud = saveCloudConfig({ ...state.cloud, apiUrl: url });
+  els.cloudUrl.value = state.cloud.apiUrl;
+  updateCloudUI();
+  toast(state.cloud.apiUrl ? 'Worker 주소를 저장했어요' : 'Worker 주소를 비웠어요');
+}
+
+async function onCloudTest() {
+  await withCloudBusy(els.btnCloudTest, async () => {
     try {
-      await testConnection(readSyncInputs());
-      updateSyncStatusLine('연결됐어요. 토큰도 맞아요', 'ok');
+      await testConnection(readCloudUrl());
+      updateCloudStatusLine('연결됐어요. Worker가 살아 있고 R2·D1 바인딩도 준비돼 있어요', 'ok');
     } catch (err) {
-      updateSyncStatusLine(err.message || '연결하지 못했어요', 'err');
+      updateCloudStatusLine(err.message || '연결하지 못했어요', 'err');
     }
   });
 }
 
-async function onSyncNow() {
-  await withSyncBusy(els.btnSyncNow, async () => {
-    const cfg = readSyncInputs();
-    state.syncCfg = saveSyncConfig(cfg);
-    els.syncUrl.value = state.syncCfg.apiUrl;
+function onCloudAuthTab(e) {
+  const b = e.target.closest('[data-authtab]');
+  if (!b) return;
+  state.authTab = b.dataset.authtab === 'signup' ? 'signup' : 'login';
+  updateCloudUI();
+}
+
+async function onCloudAuthSubmit(e) {
+  if (e) e.preventDefault();
+  const apiUrl = readCloudUrl();
+  const email = els.cloudEmail.value.trim();
+  const password = els.cloudPassword.value;
+  if (!apiUrl) { updateCloudStatusLine('Worker 서버 주소를 먼저 넣어 주세요.', 'err'); els.cloudUrl.focus(); return; }
+  if (!email) { updateCloudStatusLine('이메일을 넣어 주세요.', 'err'); els.cloudEmail.focus(); return; }
+  if (!password) { updateCloudStatusLine('비밀번호를 넣어 주세요.', 'err'); els.cloudPassword.focus(); return; }
+  if (state.authTab === 'signup' && password.length < 8) {
+    updateCloudStatusLine('비밀번호는 8자 이상으로 정해 주세요.', 'err');
+    els.cloudPassword.focus();
+    return;
+  }
+  const isSignup = state.authTab === 'signup';
+  await withCloudBusy(els.btnCloudAuthSubmit, async () => {
     try {
-      const info = await runSync(state.syncCfg);
-      updateSyncStatusLine(`동기화 완료, 책 ${info.books}권, 하이라이트 ${info.highlights}개`, 'ok');
-      if (state.view === 'reader' && state.book) {
-        state.highlights = await db.getHighlightsForBook(state.book.id);
-        renderHighlights();
-        updateReaderChrome();
-        renderDrawerList();
-      }
-      await refreshLibrary();
-      toast('동기화를 마쳤어요');
+      const res = isSignup ? await signup(apiUrl, email, password) : await login(apiUrl, email, password);
+      state.cloud = saveCloudConfig({ apiUrl, token: res.token, user: res.user });
+      els.cloudPassword.value = '';
+      els.cloudUrl.value = state.cloud.apiUrl;
+      updateCloudUI();
+      toast(isSignup ? '계정을 만들고 로그인했어요' : '로그인했어요');
+      await cloudSyncNow({ auto: true });
     } catch (err) {
-      updateSyncStatusLine(err.message || '동기화하지 못했어요', 'err');
+      updateCloudStatusLine(err.message || '로그인하지 못했어요', 'err');
     }
   });
+}
+
+async function onCloudLogout() {
+  const cur = state.cloud;
+  await logout(cur.apiUrl, cur.token);
+  state.cloud = saveCloudConfig({ apiUrl: cur.apiUrl, token: '', user: null });
+  state.transfers.clear();
+  state.uploadErrors.clear();
+  updateCloudUI();
+  renderLibrary();
+  toast('로그아웃했어요. 이 기기에 담긴 책과 하이라이트는 그대로 남아요');
+}
+
+let verifyingSession = false;
+async function verifyCloudSession() {
+  if (!isLoggedIn(state.cloud) || verifyingSession) return;
+  verifyingSession = true;
+  try {
+    const data = await fetchMe(state.cloud.apiUrl, state.cloud.token);
+    if (data.user && data.user.email && data.user.email !== state.cloud.user.email) {
+      state.cloud = saveCloudConfig({ ...state.cloud, user: { id: data.user.id || '', email: data.user.email } });
+      updateCloudUI();
+    }
+  } catch (err) {
+    if (err && err.code === 'unauthorized') handleUnauthorized();
+  } finally {
+    verifyingSession = false;
+  }
+}
+
+function handleUnauthorized() {
+  if (!state.cloud.token) return;
+  const apiUrl = state.cloud.apiUrl;
+  state.cloud = saveCloudConfig({ apiUrl, token: '', user: null });
+  updateCloudUI();
+  renderLibrary();
+  toast('로그인이 만료됐어요. 다시 로그인해 주세요', 2800);
+}
+
+// ── PDF 업로드 / 내려받기 ───────────────────
+async function uploadBookPdf(book) {
+  if (!isLoggedIn(state.cloud)) return false;
+  if (!book || book.deleted || book.hasFile === false || book.r2Key) return false;
+  if (state.transfers.has(book.id)) return false;
+  const buf = await db.getFile(book.id).catch(() => null);
+  if (!buf) return false;
+  state.uploadErrors.delete(book.id);
+  setTransfer(book.id, { kind: 'upload', ratio: 0 });
+  try {
+    const res = await uploadPdf(state.cloud, book.id, new Blob([buf], { type: 'application/pdf' }), (ratio) => {
+      setTransfer(book.id, { kind: 'upload', ratio });
+    });
+    const fresh = await db.getBook(book.id);
+    if (fresh) {
+      await db.putBook({
+        ...fresh,
+        r2Key: res.r2Key || `${state.cloud.user.id}/${book.id}.pdf`,
+        fileSize: res.fileSize || buf.byteLength,
+        cloudUploadedAt: Date.now(),
+      });
+    }
+    clearTransfer(book.id);
+    await refreshLibrary();
+    toast(`「${book.title}」 PDF를 R2에 올렸어요`, 2400);
+    return true;
+  } catch (err) {
+    clearTransfer(book.id);
+    state.uploadErrors.set(book.id, err && err.message ? err.message : 'upload failed');
+    renderLibrary();
+    console.warn('upload failed', err);
+    if (err && err.code === 'unauthorized') handleUnauthorized();
+    toast('R2 업로드를 마치지 못했어요: ' + (err && err.message ? err.message : '나중에 지금 동기화로 다시 시도해요'), 3200);
+    return false;
+  }
+}
+
+async function downloadBookPdf(book) {
+  setTransfer(book.id, { kind: 'download', ratio: 0 });
+  try {
+    const buf = await downloadPdf(state.cloud, book.id, (ratio) => setTransfer(book.id, { kind: 'download', ratio }));
+    await db.putFile(book.id, buf);
+    const patch = { hasFile: true, cloudOnly: false, size: buf.byteLength, r2Key: book.r2Key || '', fileSize: book.fileSize || buf.byteLength };
+    if (!book.cover) {
+      try {
+        const doc = await pdfjsLib.getDocument({ data: new Uint8Array(buf.slice(0)), ...PDF_OPTIONS }).promise;
+        const cover = await renderCover(doc);
+        try { doc.destroy(); } catch (_) { /* noop */ }
+        if (cover) patch.cover = cover;
+      } catch (_) { /* 표지는 없어도 열림 */ }
+    }
+    const fresh = await db.getBook(book.id);
+    if (fresh) await db.putBook({ ...fresh, ...patch });
+    await refreshLibrary();
+    return buf;
+  } finally {
+    clearTransfer(book.id);
+  }
+}
+
+// ── 동기화 흐름 ────────────────────────────
+async function cloudSyncNow({ auto = false } = {}) {
+  if (!isLoggedIn(state.cloud)) {
+    if (!auto) toast('먼저 클라우드에 로그인해 주세요');
+    return;
+  }
+  if (state.cloudBusy) return;
+  state.cloudBusy = true;
+  setSyncButtonsBusy(true);
+  try {
+    if (state.view === 'reader' && state.book) await saveProgressNow();
+    setCloudProgress('책·하이라이트 동기화 중…', null);
+    const info = await runSync(state.cloud);
+    if (state.view === 'reader' && state.book) {
+      state.highlights = await db.getHighlightsForBook(state.book.id);
+      const freshBook = await db.getBook(state.book.id);
+      if (freshBook) state.book = { ...state.book, ...freshBook };
+      renderHighlights();
+      updateReaderChrome();
+      renderDrawerList();
+    }
+    await refreshLibrary();
+    updateCloudStatusLine();
+
+    // 아직 R2에 없는 내 PDF 원본 올리기
+    const candidates = state.books.filter((b) => !b.deleted && b.hasFile !== false && !b.r2Key);
+    let uploaded = 0;
+    for (const b of candidates) {
+      const fresh = await db.getBook(b.id);
+      if (!fresh || fresh.deleted || fresh.r2Key || fresh.hasFile === false) continue;
+      const file = await db.getFile(fresh.id).catch(() => null);
+      if (!file) continue;
+      setCloudProgress(`PDF를 R2에 올리는 중 · ${fresh.title}`, 0);
+      const ok = await uploadBookPdf(fresh);
+      if (ok) uploaded++;
+    }
+    await refreshLibrary();
+    updateCloudStatusLine();
+    if (!auto) {
+      toast(uploaded
+        ? `동기화를 마쳤어요 (PDF ${uploaded}개 R2 업로드)`
+        : `동기화를 마쳤어요 (책 ${info.books}권, 하이라이트 ${info.highlights}개)`, 2600);
+    }
+  } catch (err) {
+    console.warn('cloud sync failed', err);
+    if (err && err.code === 'unauthorized') handleUnauthorized();
+    else {
+      updateCloudStatusLine(err.message || '동기화하지 못했어요', 'err');
+      toast(err.message || '동기화하지 못했어요', 3000);
+    }
+  } finally {
+    state.cloudBusy = false;
+    setSyncButtonsBusy(false);
+    setCloudProgress(null);
+  }
+}
+
+// 읽은 쪽·하이라이트가 바뀌면 로그인 상태에서만 조용히 메타를 올려 둔다
+function scheduleCloudPush() {
+  if (!isLoggedIn(state.cloud)) return;
+  clearTimeout(cloudPushTimer);
+  cloudPushTimer = setTimeout(() => { backgroundPush(); }, 2500);
+}
+
+async function backgroundPush() {
+  if (!isLoggedIn(state.cloud) || state.cloudBusy) return;
+  try {
+    await runSync(state.cloud);
+    updateCloudStatusLine();
+    if (state.view === 'reader' && state.book) {
+      state.highlights = await db.getHighlightsForBook(state.book.id);
+      renderHighlights();
+      updateReaderChrome();
+      renderDrawerList();
+    }
+  } catch (err) {
+    if (err && err.code === 'unauthorized') handleUnauthorized();
+  }
+}
+
+// 새 PDF를 담았을 때: 메타를 D1로 보내고 PDF 원본을 R2에 백그라운드 업로드
+async function backgroundPushAndUpload() {
+  if (!isLoggedIn(state.cloud)) return;
+  if (state.cloudBusy) { scheduleCloudPush(); return; }
+  state.cloudBusy = true;
+  setSyncButtonsBusy(true);
+  try {
+    setCloudProgress('책·하이라이트 동기화 중…', null);
+    await runSync(state.cloud);
+    updateCloudStatusLine();
+    const books = await db.getAllBooks();
+    for (const b of books) {
+      const fresh = await db.getBook(b.id);
+      if (!fresh || fresh.deleted || fresh.hasFile === false || fresh.r2Key) continue;
+      const file = await db.getFile(fresh.id).catch(() => null);
+      if (!file) continue;
+      setCloudProgress(`PDF를 R2에 올리는 중 · ${fresh.title}`, 0);
+      await uploadBookPdf(fresh);
+    }
+    await refreshLibrary();
+    updateCloudStatusLine();
+  } catch (err) {
+    console.warn('background cloud sync failed', err);
+    if (err && err.code === 'unauthorized') handleUnauthorized();
+  } finally {
+    state.cloudBusy = false;
+    setSyncButtonsBusy(false);
+    setCloudProgress(null);
+  }
 }
 
 // ── 힌트 ─────────────────────────────────
@@ -1292,7 +1665,10 @@ function cacheEls() {
     'hlPopDelete', 'hlPopClose', 'hlPopSave',
     'drawerBackdrop', 'drawer', 'drawerSub', 'btnDrawerClose', 'btnCopyMd', 'btnExport',
     'btnImport', 'hlList', 'modalBackdrop', 'fontModal', 'fontOptions', 'themeOptions',
-    'syncModal', 'syncUrl', 'syncToken', 'btnSyncSave', 'btnSyncTest', 'btnSyncNow', 'syncStatus',
+    'syncModal', 'syncStatus', 'syncProgress', 'syncProgressLabel', 'syncProgressPct', 'syncProgressBar',
+    'cloudUrl', 'cloudAuth', 'cloudAuthTabs', 'cloudAuthForm', 'cloudEmail', 'cloudPassword', 'cloudPwHint',
+    'btnCloudAuthSubmit', 'btnCloudUrlSave', 'btnCloudTest', 'cloudAccount', 'cloudAccountEmail', 'btnCloudLogout',
+    'btnSyncNow', 'cloudDot',
   ];
   for (const id of ids) els[id] = $(id);
 }
@@ -1326,7 +1702,7 @@ function bindEvents() {
     const id = card.dataset.id;
     const book = state.books.find((b) => b.id === id);
     if (!book) return;
-    if (book.hasFile === false) pickFileForBook(id);
+    if (book.hasFile === false && !(book.r2Key && isLoggedIn(state.cloud))) pickFileForBook(id);
     else openBook(id);
   });
   els.bookGrid.addEventListener('keydown', (e) => {
@@ -1337,7 +1713,7 @@ function bindEvents() {
     e.preventDefault();
     const book = state.books.find((b) => b.id === card.dataset.id);
     if (!book) return;
-    if (book.hasFile === false) pickFileForBook(book.id);
+    if (book.hasFile === false && !(book.r2Key && isLoggedIn(state.cloud))) pickFileForBook(book.id);
     else openBook(book.id);
   });
 
@@ -1365,10 +1741,13 @@ function bindEvents() {
     if (mq.addEventListener) mq.addEventListener('change', onChange);
   }
 
-  // 동기화
-  els.btnSyncSave.addEventListener('click', onSyncSave);
-  els.btnSyncTest.addEventListener('click', onSyncTest);
-  els.btnSyncNow.addEventListener('click', onSyncNow);
+  // 클라우드 로그인 / 동기화
+  els.btnCloudUrlSave.addEventListener('click', onCloudUrlSave);
+  els.btnCloudTest.addEventListener('click', onCloudTest);
+  els.cloudAuthTabs.addEventListener('click', onCloudAuthTab);
+  els.cloudAuthForm.addEventListener('submit', onCloudAuthSubmit);
+  els.btnCloudLogout.addEventListener('click', onCloudLogout);
+  els.btnSyncNow.addEventListener('click', () => cloudSyncNow());
 
   // 리더 상단
   els.btnBack.addEventListener('click', closeReader);
@@ -1494,6 +1873,7 @@ function bindEvents() {
         renderHighlights();
         renderDrawerList();
         toast('메모를 저장했어요');
+        scheduleCloudPush();
       }
     }
   });
@@ -1583,9 +1963,11 @@ async function init() {
   cacheEls();
   state.prefs = loadPrefs();
   applyPrefs();
-  state.syncCfg = loadSyncConfig();
+  state.cloud = loadCloudConfig();
+  updateCloudUI();
   updateShadeDots();
   bindEvents();
+  if (isLoggedIn(state.cloud)) verifyCloudSession();
   await refreshLibrary();
   await route();
 }

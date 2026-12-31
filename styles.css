@@ -159,14 +159,28 @@ h1, h2, h3, p { margin: 0; }
 .menu-item { border: none; background: none; text-align: left; padding: 0.38rem 0.6rem; border-radius: 8px; font-size: 0.9rem; white-space: nowrap; }
 .menu-item:hover { background: var(--bg-2); }
 .book-title { font-size: 1rem; font-weight: 700; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: keep-all; overflow-wrap: anywhere; }
-.book-meta { font-size: 0.78rem; color: var(--ink-3); }
+.book-meta { font-size: 0.78rem; color: var(--ink-3); word-break: keep-all; }
 .rename-input {
   width: 100%; font: inherit; font-size: 1rem; font-weight: 700; line-height: 1.25;
   border: 1px solid var(--ink); border-radius: 8px; padding: 0.1rem 0.35rem;
   background: var(--bg); color: var(--ink);
 }
 .progress { height: 3px; border-radius: 2px; background: var(--bg-3); overflow: hidden; }
-.progress > i { display: block; height: 100%; background: var(--ink); border-radius: 2px; }
+.progress > i { display: block; height: 100%; background: var(--ink); border-radius: 2px; transition: width 0.18s ease; }
+
+/* ── 클라우드 배지 ─────────────────────── */
+.cloud-dot { width: 0.44rem; height: 0.44rem; border-radius: 999px; background: var(--ink); margin-left: 0.05rem; flex: none; }
+.cover-badge {
+  position: absolute; left: 0.34rem; bottom: 0.34rem; z-index: 2;
+  display: inline-flex; align-items: center; gap: 0.15rem;
+  padding: 0.05rem 0.44rem; border-radius: 999px;
+  background: var(--bg); border: 1px solid var(--line-2); color: var(--ink-2);
+  font-size: 0.64rem; line-height: 1.4; white-space: nowrap;
+  box-shadow: 0 1px 2px rgba(24, 24, 27, 0.08);
+}
+.cover-badge.cloud { background: var(--ink-btn-bg); color: var(--ink-btn-fg); border-color: var(--ink-btn-bg); }
+.cover-badge.busy { background: var(--bg); color: var(--ink); border-color: var(--ink); }
+.cover-badge.pending { background: var(--bg); color: var(--ink-3); border-style: dashed; }
 
 .empty { display: flex; flex-direction: column; align-items: center; gap: 0.55rem; padding: 3.2rem 1rem 3.6rem; border: 1.5px dashed var(--line-2); border-radius: 20px; text-align: center; }
 .empty-art { color: var(--ink-3); margin-bottom: 0.4rem; }
@@ -375,7 +389,7 @@ h1, h2, h3, p { margin: 0; }
   box-shadow: var(--float-shadow);
 }
 .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 0.35rem; }
-.modal-head h2 { font-size: 1.25rem; font-weight: 700; }
+.modal-head h2 { font-size: 1.25rem; font-weight: 700; word-break: keep-all; }
 .modal-desc { color: var(--ink-2); font-size: 0.9rem; line-height: 1.45; margin-bottom: 0.9rem; }
 .modal-sub { font-size: 0.95rem; font-weight: 700; margin: 0.95rem 0 0.45rem; }
 .font-options { display: grid; grid-template-columns: 1fr 1fr; gap: 0.55rem; }
@@ -413,6 +427,26 @@ h1, h2, h3, p { margin: 0; }
 .sync-help ol { margin: 0.5rem 0 0; padding-left: 1.15rem; display: flex; flex-direction: column; gap: 0.3rem; line-height: 1.4; }
 .sync-help code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.8rem; background: var(--bg-2); padding: 0.05rem 0.3rem; border-radius: 5px; word-break: break-all; }
 
+/* ── 클라우드 로그인 / 동기화 ─────────────── */
+.cloud-auth { margin-top: 0.85rem; border-top: 1px solid var(--line); padding-top: 0.8rem; }
+.cloud-tabs { margin-bottom: 0.65rem; display: inline-flex; }
+.pw-hint { font-style: normal; color: var(--ink-3); margin-left: 0.2rem; }
+.cloud-account { margin-top: 0.85rem; border-top: 1px solid var(--line); padding-top: 0.8rem; }
+.cloud-account-row { display: flex; align-items: center; gap: 0.6rem; }
+.cloud-avatar { width: 2rem; height: 2rem; flex: none; display: grid; place-items: center; border: 1px solid var(--line); border-radius: 999px; font-size: 0.95rem; color: var(--ink); background: var(--bg-2); }
+.cloud-account-text { flex: 1; min-width: 0; display: flex; flex-direction: column; line-height: 1.2; }
+.cloud-email { font-weight: 700; font-size: 0.98rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cloud-account-sub { font-size: 0.74rem; color: var(--ink-3); word-break: keep-all; }
+.sync-panel { margin-top: 0.85rem; border-top: 1px solid var(--line); padding-top: 0.8rem; }
+.sync-row { display: flex; align-items: center; gap: 0.6rem; flex-wrap: wrap; }
+.sync-when { font-size: 0.78rem; color: var(--ink-3); }
+.sync-progress { margin-top: 0.6rem; display: flex; flex-direction: column; gap: 0.25rem; }
+.sync-progress-label { display: flex; justify-content: space-between; gap: 0.6rem; font-size: 0.8rem; color: var(--ink-2); }
+.sync-progress .progress { height: 5px; border-radius: 3px; }
+.sync-progress .progress > i.indeterminate { width: 38% !important; animation: sync-slide 1.1s ease-in-out infinite alternate; }
+@keyframes sync-slide { from { transform: translateX(-30%); } to { transform: translateX(190%); } }
+.sync-status { margin-top: 0.55rem; }
+
 /* ── 토스트 · 드롭 ─────────────────────── */
 .toast {
   position: fixed; left: 50%; bottom: 1.4rem; transform: translateX(-50%); z-index: 100;
@@ -437,14 +471,19 @@ h1, h2, h3, p { margin: 0; }
 
 /* ── 좁은 화면 ─────────────────────────── */
 @media (max-width: 720px) {
-  .topbar { padding: 0.55rem 0.8rem; gap: 0.4rem; }
+  .topbar { padding: 0.5rem 0.65rem; gap: 0.3rem; }
+  .brand { gap: 0.4rem; min-width: 0; }
   .brand-sub { display: none; }
-  .brand-name { font-size: 1.12rem; }
-  .brand-mark { width: 1.8rem; height: 1.8rem; }
-  .topbar-actions { gap: 0.2rem; }
-  .topbar-actions .btn.pill { padding: 0.32rem 0.62rem; }
+  .brand-name { font-size: 0.94rem; white-space: nowrap; letter-spacing: 0; }
+  .brand-mark { width: 1.65rem; height: 1.65rem; flex: none; }
+  .brand-mark svg { width: 1rem; height: 1rem; }
+  .topbar-actions { gap: 0.14rem; flex: none; }
+  .topbar-actions .btn.pill { padding: 0.3rem 0.46rem; }
   .topbar-actions .btn-label { display: none; }
-  #btnAdd .btn-label { display: inline; }
+  .topbar-actions .btn.icon-btn { width: 1.8rem; height: 1.8rem; }
+  #btnAdd { width: 2rem; height: 2rem; padding: 0; gap: 0; }
+  #btnAdd .btn-label { display: none; }
+  #btnFont .aa { font-size: 0.86em; }
   .library-main { padding: 1.1rem 0.9rem 2.4rem; }
   .book-grid { grid-template-columns: repeat(auto-fill, minmax(118px, 1fr)); gap: 1.1rem 0.8rem; }
   .cover-placeholder { font-size: 0.82rem; padding: 0.5rem; }

@@ -1,14 +1,24 @@
-# 조용한 책장 · Cloudflare 동기화 Worker
-# 1) wrangler d1 create quiet-reader-db  → 출력된 database_id 를 아래에 붙여넣기
-# 2) wrangler d1 execute quiet-reader-db --remote --file=./schema.sql
-# 3) wrangler secret put SYNC_TOKEN
-# 4) cd workers && wrangler deploy
+# 조용한 책장 · Cloudflare Worker (D1 + R2)
+#
+# 1) wrangler login
+# 2) wrangler d1 create quiet-reader-db     → 출력된 database_id 를 아래에 붙여넣기
+# 3) wrangler r2 bucket create quiet-reader-books
+# 4) wrangler d1 execute quiet-reader-db --remote --file=./workers/schema.sql
+# 5) cd workers && wrangler deploy
+#
+# 자세한 순서는 workers/README.md 참고.
 
 name = "quiet-reader-sync"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 
+# D1: 계정·세션·책 메타·하이라이트
 [[d1_databases]]
 binding = "DB"
 database_name = "quiet-reader-db"
 database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# R2: PDF 원본 바이너리 (키: {user_id}/{book_id}.pdf)
+[[r2_buckets]]
+binding = "BOOKS_BUCKET"
+bucket_name = "quiet-reader-books"
