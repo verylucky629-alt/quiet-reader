@@ -1,0 +1,15 @@
+{
+  "name": "조용한 책장",
+  "short_name": "조용한 책장",
+  "description": "순백 무채색 웹 PDF 하이라이트 리더",
+  "lang": "ko",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#FFFFFF",
+  "theme_color": "#FFFFFF",
+  "icons": [
+    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

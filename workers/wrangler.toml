@@ -1,0 +1,14 @@
+# 조용한 책장 · Cloudflare 동기화 Worker
+# 1) wrangler d1 create quiet-reader-db  → 출력된 database_id 를 아래에 붙여넣기
+# 2) wrangler d1 execute quiet-reader-db --remote --file=./schema.sql
+# 3) wrangler secret put SYNC_TOKEN
+# 4) cd workers && wrangler deploy
+
+name = "quiet-reader-sync"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "quiet-reader-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
